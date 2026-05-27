@@ -3,15 +3,17 @@ File: isp_pipeline.py
 Description: Executes the complete pipeline
 Code / Paper  Reference:
 Author: 10xEngineers Pvt Ltd
+
+modifications by Naythan Ramos - 2026
 ------------------------------------------------------------
 """
 import time
-from pathlib import Path
 import numpy as np
 import yaml
 import rawpy
 import util.utils as util
 
+from pathlib import Path
 from modules.dead_pixel_correction import DeadPixelCorrection as DPC
 from modules.digital_gain import DigitalGain as DG
 from modules.bayer_noise_reduction import BayerNoiseReduction as BNR
@@ -34,37 +36,130 @@ from modules.crop import Crop
 from modules.auto_exposure import AutoExposure as AE
 
 
+# CIE XYZ -> sRGB (standard matrix)
+XYZ_TO_SRGB = np.array([
+    [ 3.2405, -1.5371, -0.4985],
+    [-0.9693,  1.8760,  0.0416],
+    [ 0.0556, -0.2040,  1.0572]
+])
+
+# rawpy bayer pattern index -> string mapping
+BAYER_PATTERN_MAP = {
+    (0, 1, 3, 2): "rggb",
+    (2, 3, 1, 0): "bggr",
+    (3, 2, 0, 1): "gbrg",
+    (1, 0, 2, 3): "grbg",
+}
+
+
+def extract_arw_metadata(raw_path):
+    """
+    Parse a Sony ARW file and extract config-relevant metadata using rawpy.
+
+    Returns a dict with keys matching the config sections that need updating:
+        sensor_info, black_level_correction, white_balance, color_correction_matrix
+    """
+    with rawpy.imread(raw_path) as raw:
+        # --- Sensor Info ---------------------------------------------------
+        height, width = raw.raw_image.shape
+        bit_depth = int(np.ceil(np.log2(raw.white_level + 1)))
+
+        # Bayer pattern: rawpy exposes a 4-element tuple of colour indices
+        pattern_tuple = tuple(raw.raw_pattern.flatten().tolist())
+        bayer_pattern = BAYER_PATTERN_MAP.get(pattern_tuple, "rggb")
+        print(f"[ARW] Detected bayer pattern index {pattern_tuple} -> '{bayer_pattern}'")
+
+        # --- Black Level Correction ----------------------------------------
+        # black_level_per_channel is a 4-element array ordered R, Gr, Gb, B
+        blc = raw.black_level_per_channel  # (R, Gr, Gb, B)
+        white_level = raw.white_level
+
+        # --- White Balance --------------------------------------------------
+        # daylight_whitebalance gives (R, G, B, G) multipliers
+        # We want r_gain = R/G and b_gain = B/G (normalised to green)
+        dwb = raw.daylight_whitebalance
+        if dwb is not None and len(dwb) >= 3 and dwb[1] != 0:
+            r_gain = float(dwb[0]) / float(dwb[1])
+            b_gain = float(dwb[2]) / float(dwb[1])
+        else:
+            print("[ARW] Warning: daylight_whitebalance unavailable, defaulting to 1.0/1.0")
+            r_gain, b_gain = 1.0, 1.0
+
+        # --- Color Correction Matrix ----------------------------------------
+        # rgb_xyz_matrix shape is (3, 4); drop the 4th column if present
+        xyz_to_cam = raw.rgb_xyz_matrix[:3, :3]
+
+        # Invert to get Camera -> CIE XYZ, then multiply by XYZ -> sRGB
+        try:
+            cam_to_xyz = np.linalg.inv(xyz_to_cam)
+        except np.linalg.LinAlgError:
+            print("[ARW] Warning: rgb_xyz_matrix is singular, using identity CCM")
+            cam_to_xyz = np.eye(3)
+
+        ccm = XYZ_TO_SRGB @ cam_to_xyz
+
+        # Normalise rows to sum to 1 (preserves exposure)
+        row_sums = ccm.sum(axis=1, keepdims=True)
+        ccm_norm = ccm / row_sums
+
+        # Scale by 1024 to work around the integer cast in the CCM module
+        # (the module divides by 1024 internally, so this round-trips correctly)
+        ccm_scaled = ccm_norm * 1024
+
+        print(f"[ARW] Sensor: {width}x{height}, {bit_depth}-bit, pattern={bayer_pattern}")
+        print(f"[ARW] BLC offsets: R={blc[0]} Gr={blc[1]} Gb={blc[2]} B={blc[3]}, sat={white_level}")
+        print(f"[ARW] WB gains: r={r_gain:.6f}, b={b_gain:.6f}")
+        print(f"[ARW] CCM (scaled x1024):\n{ccm_scaled}")
+
+    return {
+        "sensor_info": {
+            "width":         int(width),
+            "height":        int(height),
+            "bit_depth":     int(bit_depth),
+            "bayer_pattern": bayer_pattern,
+        },
+        "black_level_correction": {
+            "r_offset":  int(blc[0]),
+            "gr_offset": int(blc[1]),
+            "gb_offset": int(blc[2]),
+            "b_offset":  int(blc[3]),
+            "r_sat":     int(white_level),
+            "gr_sat":    int(white_level),
+            "gb_sat":    int(white_level),
+            "b_sat":     int(white_level),
+        },
+        "white_balance": {
+            "r_gain": round(r_gain, 8),
+            "b_gain": round(b_gain, 8),
+        },
+        "color_correction_matrix": {
+            "corrected_red":   [round(v, 4) for v in ccm_scaled[0]],
+            "corrected_green": [round(v, 4) for v in ccm_scaled[1]],
+            "corrected_blue":  [round(v, 4) for v in ccm_scaled[2]],
+        },
+    }
+
+
 class InfiniteISP:
     """
     Infinite-ISP Pipeline
     """
 
     def __init__(self, data_path, config_path):
-        """
-        Constructor: Initialize with config and raw file path
-        and Load configuration parameter from yaml file
-        """
         self.data_path = data_path
         self.load_config(config_path)
         self.save_output_obj = util.SaveOutput()
 
     def load_config(self, config_path):
-        """
-        Load config information to respective module parameters
-        """
         self.config_path = config_path
         with open(config_path, "r", encoding="utf-8") as file:
             c_yaml = yaml.safe_load(file)
 
-        # Extract workspace info
-        self.platform = c_yaml["platform"]
-        self.raw_file = self.platform["filename"]
-        self.render_3a = self.platform["render_3a"]
-
-        # Extract basic sensor info
+        self.platform    = c_yaml["platform"]
+        self.raw_file    = self.platform["filename"]
+        self.render_3a   = self.platform["render_3a"]
         self.sensor_info = c_yaml["sensor_info"]
 
-        # Get isp module params
         self.parm_cro = c_yaml["crop"]
         self.parm_dpc = c_yaml["dead_pixel_correction"]
         self.parm_blc = c_yaml["black_level_correction"]
@@ -76,7 +171,7 @@ class InfiniteISP:
         self.parm_dem = c_yaml["demosaic"]
         self.parm_ccm = c_yaml["color_correction_matrix"]
         self.parm_gmc = c_yaml["gamma_correction"]
-        self.parm_ae = c_yaml["auto_exposure"]
+        self.parm_ae  = c_yaml["auto_exposure"]
         self.parm_csc = c_yaml["color_space_conversion"]
         self.parm_sha = c_yaml["sharpen"]
         self.parm_2dn = c_yaml["2d_noise_reduction"]
@@ -85,35 +180,61 @@ class InfiniteISP:
         self.parm_sca = c_yaml["scale"]
         self.parm_yuv = c_yaml["yuv_conversion_format"]
         self.parm_osd = c_yaml["on_screen_display"]
-        self.c_yaml = c_yaml
+        self.c_yaml   = c_yaml
 
         self.platform["rgb_output"] = self.parm_rgb["is_enable"]
-
         return c_yaml
 
+    def apply_arw_metadata(self, raw_path):
+        """
+        Extract metadata from an ARW file and overlay it onto the live config.
+        Called automatically by load_raw() for .arw files.
+        """
+        meta = extract_arw_metadata(raw_path)
+
+        # sensor_info
+        for k, v in meta["sensor_info"].items():
+            self.sensor_info[k] = v
+            self.c_yaml["sensor_info"][k] = v
+
+        # black level correction
+        for k, v in meta["black_level_correction"].items():
+            self.parm_blc[k] = v
+            self.c_yaml["black_level_correction"][k] = v
+
+        # white balance (only the gain values; leave is_auto etc. alone)
+        for k, v in meta["white_balance"].items():
+            self.parm_wbc[k] = v
+            self.c_yaml["white_balance"][k] = v
+
+        # CCM
+        for k, v in meta["color_correction_matrix"].items():
+            self.parm_ccm[k] = v
+            self.c_yaml["color_correction_matrix"][k] = v
+
+        print("[ARW] Config updated with metadata from raw file.")
+
     def load_raw(self):
-        """
-        Load raw image from provided path
-        """
-        # Load raw image file information
         path_object = Path(self.data_path, self.raw_file)
-        raw_path = str(path_object.resolve())
-        self.in_file = path_object.stem
+        raw_path    = str(path_object.resolve())
+        self.in_file  = path_object.stem
         self.out_file = "Out_" + self.in_file
 
-        self.platform["in_file"] = self.in_file
+        self.platform["in_file"]  = self.in_file
         self.platform["out_file"] = self.out_file
 
-        width = self.sensor_info["width"]
-        height = self.sensor_info["height"]
+        # ── ARW: auto-populate config from file metadata ──────────────────────
+        if path_object.suffix.lower() == ".arw":
+            self.apply_arw_metadata(raw_path)
+        # ──────────────────────────────────────────────────────────────────────
+
+        width     = self.sensor_info["width"]
+        height    = self.sensor_info["height"]
         bit_depth = self.sensor_info["bit_depth"]
 
-        # Load Raw
-        if path_object.suffix == ".raw":
+        if path_object.suffix.lower() == ".raw":
             if bit_depth > 8:
-                self.raw = np.fromfile(raw_path, dtype=np.uint16).reshape(
-                    (height, width)
-                )
+                self.raw = np.fromfile(raw_path, dtype=np.uint16).reshape((height, width))
             else:
                 self.raw = (
                     np.fromfile(raw_path, dtype=np.uint8)
@@ -121,7 +242,7 @@ class InfiniteISP:
                     .astype(np.uint16)
                 )
         else:
-            img = rawpy.imread(raw_path)
+            img      = rawpy.imread(raw_path)
             self.raw = img.raw_image
 
     def run_pipeline(self, visualize_output=True):
@@ -380,11 +501,10 @@ class InfiniteISP:
             )
 
     def execute(self, img_path=None):
-        """
-        Start execution of Infinite-ISP
-        """
         if img_path is not None:
-            self.raw_file = img_path
+            path_object = Path(img_path)
+            self.data_path = str(path_object.parent)
+            self.raw_file  = path_object.name
             self.c_yaml["platform"]["filename"] = self.raw_file
 
         self.load_raw()
